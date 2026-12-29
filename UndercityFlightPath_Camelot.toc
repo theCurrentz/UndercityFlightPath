@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Undercity Flight Path
+## IconTexture: Interface\Icons\Ability_Hunter_Pet_Bat
+## Notes: Auto-waypoints Michael Garrett (Undercity Flight Master) and pops a 1-click Star-mark & ping button when entering Undercity's Trade Quarter.
+## Author: Parker Westfall
+## Version: 0.1.0
+## SavedVariables: UndercityFlightPathDB
+
+UndercityFlightPath.lua
