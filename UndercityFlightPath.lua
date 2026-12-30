@@ -1,7 +1,7 @@
 local addonName, ns = ...
 ns = ns or {}
 
-local NPC_NAME = "Michael Garrett"
+local NPC_NAME_LOWER = "michael garrett"
 local FLIGHT_MASTER_X = 0.633
 local FLIGHT_MASTER_Y = 0.486
 local TARGET_ZONE = "undercity"
@@ -13,15 +13,16 @@ local TARGET_SUBZONES = {
 local DEFAULT_DB = {
   enabled = true,
   autoWaypoint = true,
-  point = { "TOP", "UIParent", "TOP", 0, -140 },
+  autoMarker = true,
+  autoSound = true,
 }
 
 local db = nil
-local promptButton = nil
+local starMarkerFrame = nil
+local markedUnit = nil
 local weSetWaypoint = false
 local inTargetArea = false
 local dismissedForVisit = false
-local pendingAction = nil -- "show" | "hide" | nil
 
 local function isSecret(value)
   return type(issecretvalue) == "function" and issecretvalue(value)
@@ -48,15 +49,14 @@ local function ensureDefaults(saved)
   if saved.autoWaypoint == nil then
     saved.autoWaypoint = DEFAULT_DB.autoWaypoint
   end
-  if type(saved.point) ~= "table" or #saved.point < 5 then
-    saved.point = {
-      DEFAULT_DB.point[1],
-      DEFAULT_DB.point[2],
-      DEFAULT_DB.point[3],
-      DEFAULT_DB.point[4],
-      DEFAULT_DB.point[5],
-    }
+  if saved.autoMarker == nil then
+    saved.autoMarker = DEFAULT_DB.autoMarker
   end
+  if saved.autoSound == nil then
+    saved.autoSound = DEFAULT_DB.autoSound
+  end
+  -- Clean up legacy popup position setting if present.
+  saved.point = nil
   return saved
 end
 
@@ -139,187 +139,131 @@ local function clearFlightMasterWaypoint()
   end
 end
 
-local function applyPosition(frame)
-  if not frame or not db or not db.point then
+local function playEntryPingSound()
+  if not db or not db.autoSound then
     return
   end
-  local p = db.point
-  local relFrame = _G[p[2]] or UIParent
+  if type(PlaySound) ~= "function" then
+    return
+  end
+  local soundID = SOUNDKIT and (SOUNDKIT.MAP_PING or SOUNDKIT.IG_MINIMAP_OPEN)
+  if soundID then
+    PlaySound(soundID, "SFX")
+  end
+end
+
+local function ensureStarMarkerFrame()
+  if starMarkerFrame then
+    return starMarkerFrame
+  end
+
+  local frame = CreateFrame("Frame", "UndercityFlightPathStarMarker", UIParent)
+  frame:SetSize(32, 32)
+  frame:SetFrameStrata("LOW")
+  frame:EnableMouse(false)
+
+  local tex = frame:CreateTexture(nil, "OVERLAY")
+  tex:SetAllPoints(frame)
+  tex:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_1")
+
+  local pulse = frame:CreateAnimationGroup()
+  pulse:SetLooping("BOUNCE")
+
+  local scale = pulse:CreateAnimation("Scale")
+  scale:SetScaleFrom(0.92, 0.92)
+  scale:SetScaleTo(1.15, 1.15)
+  scale:SetDuration(0.65)
+  scale:SetSmoothing("IN_OUT")
+
+  frame.pulse = pulse
+  frame:Hide()
+  starMarkerFrame = frame
+  return frame
+end
+
+local function hideStarMarker()
+  markedUnit = nil
+  if starMarkerFrame then
+    if starMarkerFrame.pulse and starMarkerFrame.pulse:IsPlaying() then
+      starMarkerFrame.pulse:Stop()
+    end
+    starMarkerFrame:ClearAllPoints()
+    starMarkerFrame:Hide()
+  end
+end
+
+local function isFlightMasterUnit(unit)
+  if type(unit) ~= "string" or isSecret(unit) then
+    return false
+  end
+  if type(UnitName) ~= "function" then
+    return false
+  end
+  local name = UnitName(unit)
+  return safeLower(name) == NPC_NAME_LOWER
+end
+
+local function attachStarToUnit(unit)
+  if not db or not db.enabled or not db.autoMarker or not inTargetArea or dismissedForVisit then
+    return false
+  end
+  if not isFlightMasterUnit(unit) then
+    return false
+  end
+  if not C_NamePlate or type(C_NamePlate.GetNamePlateForUnit) ~= "function" then
+    return false
+  end
+
+  local plate = C_NamePlate.GetNamePlateForUnit(unit, false)
+  if not plate or (type(plate.IsForbidden) == "function" and plate:IsForbidden()) then
+    return false
+  end
+
+  local frame = ensureStarMarkerFrame()
   frame:ClearAllPoints()
-  frame:SetPoint(p[1], relFrame, p[3], p[4], p[5])
+  frame:SetPoint("BOTTOM", plate, "TOP", 0, 8)
+  frame:Show()
+  if frame.pulse and not frame.pulse:IsPlaying() then
+    frame.pulse:Play()
+  end
+  markedUnit = unit
+  return true
 end
 
-local function createPromptButton()
-  if promptButton then
-    return promptButton
-  end
-
-  local btn = CreateFrame(
-    "Button",
-    "UndercityFlightPathButton",
-    UIParent,
-    "SecureActionButtonTemplate,BackdropTemplate"
-  )
-  btn:SetSize(310, 58)
-  btn:SetFrameStrata("DIALOG")
-  btn:SetClampedToScreen(true)
-  btn:SetMovable(true)
-  btn:EnableMouse(true)
-  btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-  btn:RegisterForDrag("LeftButton")
-
-  if type(btn.SetBackdrop) == "function" then
-    btn:SetBackdrop({
-      bgFile = "Interface\\Buttons\\WHITE8X8",
-      edgeFile = "Interface\\Buttons\\WHITE8X8",
-      edgeSize = 1,
-    })
-    btn:SetBackdropColor(0.08, 0.07, 0.05, 0.94)
-    btn:SetBackdropBorderColor(0.95, 0.78, 0.24, 0.95)
-  end
-
-  -- Secure macro attributes:
-  -- Left-click: target Michael Garrett, assign Star (!1 avoids toggling off), and ping him.
-  -- Right-click: open Yellow Star world marker placement reticle (when in a party/raid).
-  local leftMacro = table.concat({
-    "/targetexact " .. NPC_NAME,
-    "/tm [@target,exists] !1",
-    "/ping [@target,exists]",
-  }, "\n")
-  btn:SetAttribute("type1", "macro")
-  btn:SetAttribute("macrotext1", leftMacro)
-  btn:SetAttribute("type2", "macro")
-  btn:SetAttribute("macrotext2", "/wm 5")
-
-  -- Bat Handler icon
-  local icon = btn:CreateTexture(nil, "ARTWORK")
-  icon:SetSize(36, 36)
-  icon:SetPoint("LEFT", btn, "LEFT", 11, 0)
-  icon:SetTexture("Interface\\Icons\\Ability_Hunter_Pet_Bat")
-  icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-  -- Yellow Star raid marker badge
-  local star = btn:CreateTexture(nil, "OVERLAY")
-  star:SetSize(18, 18)
-  star:SetPoint("TOPRIGHT", icon, "TOPRIGHT", 6, 6)
-  star:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_1")
-
-  -- Title
-  local title = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 10, -2)
-  title:SetPoint("RIGHT", btn, "RIGHT", -28, 0)
-  title:SetJustifyH("LEFT")
-  title:SetTextColor(1.0, 0.86, 0.32, 1.0)
-  title:SetText("Undercity Flight Master")
-
-  -- Subtitle
-  local sub = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
-  sub:SetPoint("RIGHT", btn, "RIGHT", -28, 0)
-  sub:SetJustifyH("LEFT")
-  sub:SetTextColor(0.88, 0.88, 0.90, 1.0)
-  sub:SetText("Left-Click: Star & Ping  |  Right-Click: Star Marker")
-
-  -- Subtle hover highlight
-  btn:SetScript("OnEnter", function(self)
-    if type(self.SetBackdropColor) == "function" then
-      self:SetBackdropColor(0.14, 0.12, 0.07, 0.98)
-      self:SetBackdropBorderColor(1.0, 0.88, 0.36, 1.0)
-    end
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Undercity Flight Path", 1.0, 0.84, 0.25)
-    GameTooltip:AddLine("Target: " .. NPC_NAME .. " (Trade Quarter 63.3, 48.6)", 0.9, 0.9, 0.9)
-    GameTooltip:AddLine("Left-Click: Target, Star-mark (!1), and Ping", 0.75, 0.95, 0.75)
-    GameTooltip:AddLine("Right-Click: Place Yellow Star world marker (in group)", 0.75, 0.85, 1.0)
-    GameTooltip:AddLine("Shift + Drag to move", 0.65, 0.65, 0.65)
-    GameTooltip:Show()
-  end)
-
-  btn:SetScript("OnLeave", function(self)
-    if type(self.SetBackdropColor) == "function" then
-      self:SetBackdropColor(0.08, 0.07, 0.05, 0.94)
-      self:SetBackdropBorderColor(0.95, 0.78, 0.24, 0.95)
-    end
-    GameTooltip:Hide()
-  end)
-
-  -- Shift + Drag to reposition
-  btn:SetScript("OnDragStart", function(self)
-    if IsShiftKeyDown() then
-      self:StartMoving()
-    end
-  end)
-
-  btn:SetScript("OnDragStop", function(self)
-    self:StopMovingOrSizing()
-    local point, _, relPoint, xOfs, yOfs = self:GetPoint()
-    if db and point and relPoint then
-      db.point = { point, "UIParent", relPoint, math.floor((xOfs or 0) + 0.5), math.floor((yOfs or 0) + 0.5) }
-    end
-  end)
-
-  -- Dismiss button
-  local closeBtn = CreateFrame("Button", nil, btn)
-  closeBtn:SetSize(20, 20)
-  closeBtn:SetPoint("TOPRIGHT", btn, "TOPRIGHT", -4, -4)
-
-  local closeText = closeBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  closeText:SetPoint("CENTER", 0, 0)
-  closeText:SetText("x")
-  closeText:SetTextColor(0.75, 0.75, 0.75, 1.0)
-
-  closeBtn:SetScript("OnEnter", function()
-    closeText:SetTextColor(1.0, 0.4, 0.4, 1.0)
-  end)
-  closeBtn:SetScript("OnLeave", function()
-    closeText:SetTextColor(0.75, 0.75, 0.75, 1.0)
-  end)
-  closeBtn:SetScript("OnClick", function()
-    dismissedForVisit = true
-    clearFlightMasterWaypoint()
-    if InCombatLockdown() then
-      pendingAction = "hide"
-    else
-      btn:Hide()
-    end
-  end)
-
-  applyPosition(btn)
-  btn:Hide()
-  promptButton = btn
-  return btn
-end
-
-local function showPrompt()
-  local btn = createPromptButton()
-  if InCombatLockdown() then
-    pendingAction = "show"
+local function scanExistingNameplates()
+  if not db or not db.enabled or not db.autoMarker or not inTargetArea or dismissedForVisit then
+    hideStarMarker()
     return
   end
-  pendingAction = nil
-  btn:Show()
-end
+  if not C_NamePlate or type(C_NamePlate.GetNamePlates) ~= "function" then
+    return
+  end
 
-local function hidePrompt()
-  if not promptButton then
-    pendingAction = nil
+  local plates = C_NamePlate.GetNamePlates()
+  if type(plates) ~= "table" then
     return
   end
-  if InCombatLockdown() then
-    pendingAction = "hide"
-    return
+
+  for _, plate in ipairs(plates) do
+    if plate and (type(plate.IsForbidden) ~= "function" or not plate:IsForbidden()) then
+      local unit = plate.namePlateUnitToken
+      if not unit and plate.UnitFrame then
+        unit = plate.UnitFrame.unit
+      end
+      if unit and attachStarToUnit(unit) then
+        return
+      end
+    end
   end
-  pendingAction = nil
-  promptButton:Hide()
 end
 
 local function updateLocationState()
   if not db or not db.enabled then
-    if inTargetArea then
+    if inTargetArea or markedUnit or weSetWaypoint then
       inTargetArea = false
       dismissedForVisit = false
       clearFlightMasterWaypoint()
-      hidePrompt()
+      hideStarMarker()
     end
     return
   end
@@ -330,16 +274,17 @@ local function updateLocationState()
       inTargetArea = true
       dismissedForVisit = false
       setFlightMasterWaypoint()
-      showPrompt()
-    elseif not dismissedForVisit and promptButton and not promptButton:IsShown() then
-      showPrompt()
+      playEntryPingSound()
+      scanExistingNameplates()
+    elseif not dismissedForVisit and not markedUnit then
+      scanExistingNameplates()
     end
   else
-    if inTargetArea then
+    if inTargetArea or markedUnit or weSetWaypoint then
       inTargetArea = false
       dismissedForVisit = false
       clearFlightMasterWaypoint()
-      hidePrompt()
+      hideStarMarker()
     end
   end
 end
@@ -350,7 +295,8 @@ eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("ZONE_CHANGED")
 eventFrame:RegisterEvent("ZONE_CHANGED_INDOORS")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+eventFrame:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
 eventFrame:RegisterEvent("TAXIMAP_OPENED")
 
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
@@ -360,16 +306,20 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
     end
     UndercityFlightPathDB = ensureDefaults(UndercityFlightPathDB)
     db = UndercityFlightPathDB
-    createPromptButton()
     updateLocationState()
     return
   end
 
-  if event == "PLAYER_REGEN_ENABLED" then
-    if pendingAction == "show" then
-      showPrompt()
-    elseif pendingAction == "hide" then
-      hidePrompt()
+  if event == "NAME_PLATE_UNIT_ADDED" then
+    if inTargetArea and not dismissedForVisit then
+      attachStarToUnit(arg1)
+    end
+    return
+  end
+
+  if event == "NAME_PLATE_UNIT_REMOVED" then
+    if arg1 and arg1 == markedUnit then
+      hideStarMarker()
     end
     return
   end
@@ -378,7 +328,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
     if inTargetArea then
       dismissedForVisit = true
       clearFlightMasterWaypoint()
-      hidePrompt()
+      hideStarMarker()
     end
     return
   end
@@ -389,39 +339,35 @@ end)
 SLASH_UNDERCITYFLIGHTPATH1 = "/ucfp"
 SlashCmdList["UNDERCITYFLIGHTPATH"] = function(msg)
   local cmd = safeLower(msg):match("^%s*(%S*)") or ""
-  if cmd == "test" or cmd == "show" then
-    dismissedForVisit = false
-    if isInUndercityTradeQuarter() then
-      setFlightMasterWaypoint()
-    end
-    showPrompt()
-    printMsg("Showing Flight Master button (Shift+Drag to move).")
-  elseif cmd == "hide" then
+  if cmd == "clear" or cmd == "hide" then
     dismissedForVisit = true
     clearFlightMasterWaypoint()
-    hidePrompt()
-    printMsg("Hidden.")
-  elseif cmd == "reset" then
-    if db then
-      db.point = {
-        DEFAULT_DB.point[1],
-        DEFAULT_DB.point[2],
-        DEFAULT_DB.point[3],
-        DEFAULT_DB.point[4],
-        DEFAULT_DB.point[5],
-      }
-      applyPosition(createPromptButton())
-    end
-    printMsg("Position reset to default.")
+    hideStarMarker()
+    printMsg("Cleared active waypoint and marker for this visit.")
   elseif cmd == "waypoint" then
     if db then
       db.autoWaypoint = not db.autoWaypoint
       printMsg("Auto 3D waypoint: " .. (db.autoWaypoint and "ON" or "OFF"))
       if not db.autoWaypoint then
         clearFlightMasterWaypoint()
-      elseif inTargetArea then
+      elseif inTargetArea and not dismissedForVisit then
         setFlightMasterWaypoint()
       end
+    end
+  elseif cmd == "marker" then
+    if db then
+      db.autoMarker = not db.autoMarker
+      printMsg("Auto nameplate Star marker: " .. (db.autoMarker and "ON" or "OFF"))
+      if not db.autoMarker then
+        hideStarMarker()
+      elseif inTargetArea and not dismissedForVisit then
+        scanExistingNameplates()
+      end
+    end
+  elseif cmd == "sound" then
+    if db then
+      db.autoSound = not db.autoSound
+      printMsg("Entry ping sound: " .. (db.autoSound and "ON" or "OFF"))
     end
   elseif cmd == "toggle" then
     if db then
@@ -434,15 +380,17 @@ SlashCmdList["UNDERCITYFLIGHTPATH"] = function(msg)
     local subzone = GetSubZoneText and GetSubZoneText() or ""
     local mapID = getCurrentMapID()
     printMsg(string.format(
-      "Enabled=%s | Waypoint=%s | Zone=%s | SubZone=%s | MapID=%s | Active=%s",
+      "Enabled=%s | Waypoint=%s | Marker=%s | Sound=%s | Zone=%s | SubZone=%s | MapID=%s | Active=%s",
       tostring(db and db.enabled),
       tostring(db and db.autoWaypoint),
+      tostring(db and db.autoMarker),
+      tostring(db and db.autoSound),
       tostring(isSecret(zone) and "<secret>" or zone),
       tostring(isSecret(subzone) and "<secret>" or subzone),
       tostring(mapID),
       tostring(inTargetArea)
     ))
   else
-    printMsg("Commands: /ucfp test | hide | reset | waypoint | toggle | status")
+    printMsg("Commands: /ucfp toggle | waypoint | marker | sound | clear | status")
   end
 end
